@@ -1,0 +1,154 @@
+from fastapi import FastAPI
+from pydantic import BaseModel
+import pandas as pd
+import joblib
+from sklearn.model_selection import train_test_split
+from sklearn.ensemble import RandomForestClassifier
+import requests
+
+app = FastAPI()
+
+# -----------------------------
+# 1️⃣ Kullanıcı veri modeli
+# -----------------------------
+class MLRequest(BaseModel):
+    temperature: float
+    humidity: float
+    wind_speed: float
+    rain: bool
+    aqi: int
+    pm25: float
+    age_group: str
+    pregnancy_status: str
+    respiratory_disease: str
+    cardio_disease: str
+    activity: str
+
+# -----------------------------
+# 2️⃣ Eğitim fonksiyonu
+# -----------------------------
+def train_and_save_model():
+    data = pd.read_csv("training_data.csv")
+    X = data.drop("activity_ok", axis=1)
+    y = data["activity_ok"]
+
+    categorical_cols = ["age_group","pregnancy_status","respiratory_disease","cardio_disease","activity"]
+    X = pd.get_dummies(X, columns=categorical_cols)
+
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+    model = RandomForestClassifier(n_estimators=100, random_state=42)
+    model.fit(X_train, y_train)
+
+    joblib.dump(model, "activity_model.pkl")
+    print("✅ Model başarıyla eğitildi ve kaydedildi!")
+
+# -----------------------------
+# 3️⃣ Modeli yükle
+# -----------------------------
+try:
+    model = joblib.load("activity_model.pkl")
+    print("📂 Kayıtlı model yüklendi.")
+except:
+    print("⚠️ Model bulunamadı, eğitim başlatılıyor...")
+    train_and_save_model()
+    model = joblib.load("activity_model.pkl")
+
+# -----------------------------
+# 4️⃣ OpenWeather API’den canlı veri çekme
+# -----------------------------
+OPENWEATHER_API_KEY = "BURAYA_API_KEYINIZI_YAZIN"
+
+def get_realtime_weather(lat: float, lon: float):
+    weather_url = f"http://api.openweathermap.org/data/2.5/weather?lat={lat}&lon={lon}&appid={OPENWEATHER_API_KEY}&units=metric"
+    weather = requests.get(weather_url).json()
+
+    air_url = f"http://api.openweathermap.org/data/2.5/air_pollution?lat={lat}&lon={lon}&appid={OPENWEATHER_API_KEY}"
+    air = requests.get(air_url).json()
+
+    return {
+        "temperature": weather["main"]["temp"],
+        "humidity": weather["main"]["humidity"],
+        "wind_speed": weather["wind"]["speed"],
+        "rain": "rain" in weather,
+        "aqi": air["list"][0]["main"]["aqi"],
+        "pm25": air["list"][0]["components"]["pm2_5"]
+    }
+
+# -----------------------------
+# 5️⃣ NASA TEMPO L3 API’den canlı veri çekme
+# -----------------------------
+# Not: NASA TEMPO verilerine NASA EarthData portalından token ile erişilir.
+# Burada örnek olarak AQI ve PM2.5 benzeri değerleri JSON döndürdüğü varsayılıyor.
+TEMPO_API_URL = "BURAYA_TEMPO_API_URL"
+TEMPO_TOKEN = "BURAYA_TEMPO_TOKEN"
+
+def get_tempo_data(lat: float, lon: float):
+    headers = {"Authorization": f"Bearer {TEMPO_TOKEN}"}
+    params = {"latitude": lat, "longitude": lon}
+    resp = requests.get(TEMPO_API_URL, headers=headers, params=params).json()
+
+    # TEMPO L3 datasında ozon, NO2 gibi ek ölçümler de olabilir.
+    return {
+        "aqi": resp.get("aqi", 2),        # Örnek: varsa gerçek alanı kullan
+        "pm25": resp.get("pm25", 10.0)    # Örnek: varsa gerçek alanı kullan
+    }
+
+# -----------------------------
+# 6️⃣ Tahmin fonksiyonu
+# -----------------------------
+def make_prediction(user_input: dict):
+    user_data = pd.DataFrame([user_input])
+    categorical_cols = ["age_group","pregnancy_status","respiratory_disease","cardio_disease","activity"]
+    user_data = pd.get_dummies(user_data, columns=categorical_cols)
+
+    missing_cols = set(model.feature_names_in_) - set(user_data.columns)
+    for col in missing_cols:
+        user_data[col] = 0
+    user_data = user_data[model.feature_names_in_]
+
+    prediction = model.predict(user_data)[0]
+    probability = model.predict_proba(user_data)[0][prediction]
+    status = "Uygun" if prediction == 1 else "Uygun Değil"
+
+    return {"durum": status, "probability": round(probability, 2)}
+
+# -----------------------------
+# 7️⃣ JSON üzerinden manuel tahmin endpointi
+# -----------------------------
+@app.post("/predict_activity")
+def predict_activity(req: MLRequest):
+    result = make_prediction(req.dict())
+    result["aktivite"] = req.activity
+    return result
+
+# -----------------------------
+# 8️⃣ OpenWeather + TEMPO L3 birleşik tahmin endpointi
+# -----------------------------
+@app.get("/predict_realtime")
+def predict_realtime(lat: float, lon: float, age_group: str, pregnancy_status: str,
+                     respiratory_disease: str, cardio_disease: str, activity: str):
+    ow_data = get_realtime_weather(lat, lon)
+    tempo_data = get_tempo_data(lat, lon)
+
+    merged_data = {**ow_data, **tempo_data,
+                   "age_group": age_group,
+                   "pregnancy_status": pregnancy_status,
+                   "respiratory_disease": respiratory_disease,
+                   "cardio_disease": cardio_disease,
+                   "activity": activity}
+
+    result = make_prediction(merged_data)
+    result["aktivite"] = activity
+    result["location"] = {"lat": lat, "lon": lon}
+    return result
+
+# -----------------------------
+# 9️⃣ Eğitim endpointi
+# -----------------------------
+@app.post("/train_model")
+def retrain_model():
+    train_and_save_model()
+    global model
+    model = joblib.load("activity_model.pkl")
+    return {"status": "Model yeniden eğitildi ve güncellendi."}
